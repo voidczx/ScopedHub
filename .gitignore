@@ -1,0 +1,15 @@
+# Unreal generated outputs
+**/Binaries/
+**/Intermediate/
+**/Saved/
+**/DerivedDataCache/
+
+# IDE / OS artifacts
+.vs/
+.idea/
+.vscode/
+*.sln
+*.suo
+*.user
+.DS_Store
+Thumbs.db
