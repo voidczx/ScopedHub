@@ -2,9 +2,9 @@
 name: scoped-hub-adoption
 description: Guides Unreal Engine ScopedHub channel design, strongly-typed key declaration, World/GameInstance domain and host selection, lifecycle revocation, and cross-language bridge checklists.
 metadata:
-  version: 1.0.0
+  version: 1.1.0
   domain: Development
-  keywords: [scoped-hub, ScopedHub, decouple, gate, aggregator, state, signal, query, invoke, gamemode, gamestate, gameinstance, unreal-engine]
+  keywords: [scoped-hub, ScopedHub, decouple, gate, aggregator, state, signal, query, invoke, routed, fallback-chain, gamemode, gamestate, gameinstance, unreal-engine]
 ---
 
 # ScopedHub 选型与接入规范
@@ -37,8 +37,8 @@ metadata:
 | `ScopedHubSubsystem.h` / `ScopedHubGameInstanceSubsystem.h` | **双域子系统入口**：`UScopedHubSubsystem`（World 域）与 `UScopedHubGameInstanceSubsystem`（GameInstance 域），可通过 `FScopedHubRef` / `FConstScopedHubRef` 无缝传入所有 Key 辅助方法 |
 | `Observe/ScopedHubObserveKeys.h` | **Observe 强类型契约键**：`TScopedStateKey<TValue, THost>`、`TScopedSignalKey<TPayload, THost>` |
 | `Influence/ScopedHubInfluenceKeys.h` | **Influence 强类型契约键**：`TScopedGateKey<THost>`、`TScopedAggregatorKey<TValue, THost>` |
-| `Query/ScopedHubQueryKeys.h` | **Query / Invoke 强类型契约键**：`TScopedQueryKey<TRequest, TResponse, THost>`（支持 `void` 请求/响应组合） |
-| `ScopedHubTypes.h` / `ScopedHubValue.h` / `Influence/ScopedHubInfluenceTypes.h` / `Query/ScopedHubQueryTypes.h` | **基础类型与值载体**：`FScopedHubHandle`、`FScopedChannelSchema`、`FScopedQuerySchema`、`EScopedAggregatorOp`、`EScopedQueryStatus`、`FScopedValue`、`FScopedHubValueBox` |
+| `Query/ScopedHubQueryKeys.h` | **Query / Invoke 强类型契约键**：`TScopedQueryKey<TRequest, TResponse, THost>`（支持 `void`、标量、`enum`/`UENUM` 与 `USTRUCT` 组合；提供 `MakeRouted` / `MakeRoutedByField<TField>` / `MakeFallbackChain` / `MakeKeyedFallbackChain` / `MakeKeyedFallbackChainByField<TField>`） |
+| `ScopedHubTypes.h` / `ScopedHubValue.h` / `Influence/ScopedHubInfluenceTypes.h` / `Query/ScopedHubQueryTypes.h` | **基础类型与值载体**：`FScopedHubHandle`、`FScopedChannelSchema`、`FScopedQuerySchema`、`EScopedAggregatorOp`、`EScopedQueryStatus`、`EScopedQueryDispatchMode`、`EScopedQueryRouteKeyKind`、`EScopedQueryRouteMatchKind`、`FScopedQueryRouteMatcher`、`FScopedHubQueryRouteBox`、`FScopedValue`、`FScopedHubValueBox` |
 
 ### 推荐工程守卫
 1. **静态顶层契约键**：所有通道 `FGameplayTag` 应通过 `UE_DECLARE_GAMEPLAY_TAG_EXTERN` / `UE_DEFINE_GAMEPLAY_TAG_COMMENT` 统一声明，并将 `TScoped*Key` 放在独立的契约头文件中；禁止在业务函数或循环内动态拼接字符串 Key。
@@ -57,12 +57,32 @@ metadata:
 | **Signal** | 瞬时广播事件 | 任意发射 | 无回放、不去重 | 怪物出生/死亡、回合结束、界面展示完成 |
 | **Gate** | 单调引用计数布尔门闩（`0→1` / `1→0`） | 多租约独立计票 | 默认 `true` | 隐身/隐藏控制、禁用输入门闩、启用追踪开关 |
 | **Aggregator** | 多源数值管线或优先级覆写栈 | 多 Modifier 组合 | 默认 `true` | 攻击力/移速/透明度多源合成（`Add → Multiply → ClampMin → ClampMax → Override`）、移动模式/交互策略优先级覆写（`Override`） |
-| **Query / Invoke** | 1 对 1 独占同步问答 / 指令 | 单 Handler 独占 | 不适用 | 同步状态询问（`CanJump` / 掉落计算）、无硬依赖同步指令（立即销毁投射物） |
+| **Query / Invoke** | 严格同步单一胜出问答 / 指令 | 默认独占；可选 `Routed`（静态键分区）或 `FallbackChain`（优先级责任链） | 不适用 | 同步状态询问（`CanJump` / 掉落计算）、按号段/Tag 分区的扩展分发、责任链认领指令 |
 
 关键约束：
 - **禁止 `TScopedAggregatorKey<bool>`**（C++ 编译期已通过 `static_assert` 拒绝）：单调开关用 `TScopedGateKey`，优先级策略切换用 `FGameplayTag` / 枚举 / 结构体类型的 `TScopedAggregatorKey`。
 - **禁止前置探测“有没有 Handler”**：直接调用 `Execute` / `TryQuery` 并显式处理 `EScopedQueryStatus`（`Handled` / `NoHandler` / `Declined` / `Invalid` / `CycleDetected`）；Handler 返回 `false` 表示 `Declined`。
+- **Query 严格同步（禁用异步）**：Query / Invoke 仅用于同步问答与同步指令，绝不返回异步句柄或等待协程；若业务需异步回传，请用同步 `Invoke` 发起，再通过 `Signal` / `State` 异步回推结果。
 - **重入保护**：World 与 GameInstance 共享最大派发嵌套深度上限 `MaxDispatchDepth = 16`，超限触发 `CycleDetected` 保护。
+
+### Query 多绑定单一胜出规则（`Exclusive` / `Routed` / `FallbackChain`）
+
+`FScopedQuerySchema` 内置 `DispatchMode`、`RouteKeyKind` 与 `RouteKeyField`，所有模式均保证**单次执行至多产出 1 个 `Handled` 胜出者**（默认仍为 0 额外堆分配的 `Exclusive` 1 对 1 槽位）：
+
+1. **三种分发模式（`EScopedQueryDispatchMode`）**
+   - **`Exclusive`（默认）**：1 对 1 独占；重复注册、或传入非默认 `FScopedQueryRouteMatcher` / 非 0 `Priority` 一律在注册期报错拒绝。
+   - **`Routed`（静态键分区路由）**：必须声明 `RouteKeyKind`（`Int32` 含 `<=32bit enum`、`Int64` 含 `64bit enum`、`GameplayTag`），支持直接以标量 `TRequest` 作为路由键，或通过 `MakeRoutedByField<TField>(Tag, FieldName)` 从 `USTRUCT` 声明式提键（`RegisterQuerySchema` 时经 UE 反射校验并缓存 `const FProperty*`）。执行时按 `(Priority 降序, Specificity 降序)` 选出**唯一**活跃匹配 Handler 并仅调用它；若该胜出者返回 `Declined`，**绝不静默落穿**到次优候选。
+   - **`FallbackChain`（优先级责任链）**：支持无键（`MakeFallbackChain`）或附带静态路由键预过滤（`MakeKeyedFallbackChain` / `MakeKeyedFallbackChainByField<TField>`）；按 `(Priority 降序, Specificity 降序, HandleId 降序)` 依次尝试匹配的活跃候选，**首个 `Handled` 立即短路返回**，`Declined` 自动落穿下一候选。
+
+2. **小 Scope 胜出阶梯与 `Routed` 注册期冲突硬拒**
+   - 同一 `Priority` 内的 Specificity 阶梯：`Exact`（Tier 3）> `Range`（区间跨度越小越优）/ `TagPrefix`（Tag 层级越深越优）（Tier 2）> `Fallback`（Tier 1）。
+   - `Routed` 在同一 `Priority` 下采用**层状小 Scope 共存 + 冲突注册期硬拒**（数学上 100% 与注册/加载顺序无关）：
+     - **允许共存**：严格嵌套区间（如 `[100, 199]` 与 `[110, 120]`）、`Exact` 落入非退化区间（如 `115` 与 `[100, 199]`）、严格父子 `TagPrefix`（如 `Item` 与 `Item.Weapon`）、以及不同 `Priority` 的覆盖；执行时更窄范围确定性胜出。
+     - **注册期直接报错拒绝**：重复 `Exact`、相同 `Range`、交叉部分重叠的 `Range`（如 `[100, 150]` 与 `[120, 200]`）、退化单点 `Range [V, V]` 与 `Exact(V)` 碰撞、重复 `TagPrefix`、重复 `Fallback`、以及单个 `RouteMatcher` 内部自冲突或空子句。
+   - 单条 `FScopedHubHandle` 原子拥有该次注册的全部匹配子句，`Revoke(Handle)` / `RevokeByOwner(Owner)` 仅精准摘除对应条目，不影响同槽其他提供者。
+
+3. **多源只读收集的拆解范式（不引入 `Collect` 原语）**
+   - 当调用方需要向多个活跃模块收集只读数据（例如聚合多模块候选项）时，不要试图扩展多返回值 Query，而是拆解为现有原语组合：调用方先挂载独占 `Exclusive Invoke(Publish...)` 接收端，再广播 `Signal(Refresh...)`，由各活跃订阅者同步回调 `Publish` 上报不可变快照。
 
 ---
 
@@ -103,8 +123,8 @@ metadata:
 
 若项目通过脚本运行时（如 TypeScript/Puerts、Lua 等）或蓝图访问 `ScopedHub`：
 1. **Tag 名称单一事实源**：先在 C++ 侧定义 `UE_DEFINE_GAMEPLAY_TAG_COMMENT(TAG_ScopedHub_..., "ScopedHub...", "...")`，再通过项目的类型/Tag 导出管线暴露给脚本层引用，禁止两端各自手写裸字符串。
-2. **双端核对三项 Schema**：确保两端对**原语分类**、**载荷类型**（`EScopedValueKind` / `UScriptStruct`）与**Host 类型**保持一致，并在初始化期或自动化测试中调用 `RegisterSchema` 做防漂移校验。
-3. **复用外部生命周期钩子与 ValueBox**：`UScopedHubDomain` 提供了语言无关的 `TrackExternalHost` / `TrackExternalOwner` / `RegisterExternalLifecycleListener` 冷路径生命周期钩子及 `FScopedHubValueBox` 传输载体，供脚本桥接层实现跨语言同步回收与低 FFI 开销封装。
+2. **双端核对完整 Schema**：确保两端对**原语分类**、**载荷类型**（`EScopedValueKind` / `UScriptStruct`）、**Host 类型**以及 Query 的 **`DispatchMode` / `RouteKeyKind` / `RouteKeyField`** 保持一致，并在初始化期或自动化测试中调用 `RegisterSchema` 做防漂移校验。
+3. **复用外部生命周期钩子、ValueBox 与 RouteBox**：`UScopedHubDomain` 提供了语言无关的 `TrackExternalHost` / `TrackExternalOwner` / `RegisterExternalLifecycleListener` 冷路径生命周期钩子、`FScopedHubValueBox` 传输载体与 `FScopedHubQueryRouteBox` 路由匹配器载体，供脚本桥接层实现跨语言同步回收与多绑定路由对齐（桥接层传递空 `RouteKeyField` 时须显式传 `NAME_None`，避免脚本 `undefined` 隐式转成非空 `FName`）。
 4. **自动化测试闭环**：插件在 `Source/ScopedHubRuntime/Private/Tests/` 下自带完整的 UE Automation Tests（覆盖 Observe / Influence / Query / World-GameInstance 跨生命周期撤销），修改或接入后应编译插件并运行 `ScopedHub` 自动化测试套件。
 
 ---
@@ -127,6 +147,8 @@ UE_DECLARE_GAMEPLAY_TAG_EXTERN(TAG_ScopedHub_Demo_MatchReady);
 UE_DECLARE_GAMEPLAY_TAG_EXTERN(TAG_ScopedHub_Demo_StealthConceal);
 UE_DECLARE_GAMEPLAY_TAG_EXTERN(TAG_ScopedHub_Demo_MoveSpeedScale);
 UE_DECLARE_GAMEPLAY_TAG_EXTERN(TAG_ScopedHub_Demo_CanJump);
+UE_DECLARE_GAMEPLAY_TAG_EXTERN(TAG_ScopedHub_Demo_ResolveItemPrice);
+UE_DECLARE_GAMEPLAY_TAG_EXTERN(TAG_ScopedHub_Demo_TryConsumeByUid);
 
 inline TScopedStateKey<bool, AGameModeBase> GetMatchReadyStateKey()
 {
@@ -143,9 +165,21 @@ inline TScopedAggregatorKey<float, APawn> GetMoveSpeedScaleKey()
 	return TScopedAggregatorKey<float, APawn>(TAG_ScopedHub_Demo_MoveSpeedScale);
 }
 
+// 假设 FDemoPriceRequest 为包含 UPROPERTY() int32 ItemId 的 USTRUCT
 inline TScopedQueryKey<void, bool, APawn> GetCanJumpQueryKey()
 {
 	return TScopedQueryKey<void, bool, APawn>(TAG_ScopedHub_Demo_CanJump);
+}
+
+inline TScopedQueryKey<FDemoPriceRequest, int32, AGameModeBase> GetResolveItemPriceQueryKey()
+{
+	return TScopedQueryKey<FDemoPriceRequest, int32, AGameModeBase>::MakeRoutedByField<int32>(
+		TAG_ScopedHub_Demo_ResolveItemPrice, GET_MEMBER_NAME_CHECKED(FDemoPriceRequest, ItemId));
+}
+
+inline TScopedQueryKey<int64, void, AGameModeBase> GetTryConsumeByUidInvokeKey()
+{
+	return TScopedQueryKey<int64, void, AGameModeBase>::MakeFallbackChain(TAG_ScopedHub_Demo_TryConsumeByUid);
 }
 ```
 
@@ -164,12 +198,34 @@ void UMyGameplayComponent::BeginPlay()
 		return;
 	}
 
-	// 注册 Query Handler（由 Owner 托管生命周期）
+	// 注册独占 Query Handler（由 Owner 托管生命周期）
 	GetCanJumpQueryKey().RegisterHandler(Hub, OwnerPawn, this, [this](bool& bOutCanJump) -> bool
 	{
 		bOutCanJump = bHasJumpAnim;
 		return true;
 	}, TEXT("JumpAbility"));
+
+	// 示例：Routed 按号段注册（同优先级下更窄 Range 或 Exact 自动胜出，交叉重叠在注册期报错拒绝）
+	if (AGameModeBase* GameMode = GetWorld()->GetAuthGameMode())
+	{
+		GetResolveItemPriceQueryKey().RegisterHandler(
+			Hub, GameMode, this,
+			FScopedQueryRouteMatcher::RangeInt32(10000, 19999),
+			[](const FDemoPriceRequest& Req, int32& OutPrice) -> bool
+			{
+				OutPrice = Req.ItemId % 1000;
+				return true;
+			}, TEXT("StandardItemPricing"));
+
+		// 示例：FallbackChain 按优先级尝试认领，返回 false（Declined）自动落穿下一候选
+		GetTryConsumeByUidInvokeKey().RegisterHandler(
+			Hub, GameMode, this,
+			FScopedQueryRouteMatcher::Fallback(/*InPriority=*/10),
+			[this](int64 Uid) -> bool
+			{
+				return TryConsumeOwnedUid(Uid);
+			}, TEXT("InventoryA"));
+	}
 
 	// 叠加数值修饰器（保留单条 Handle 以便局部取消）
 	SlowModifierHandle = GetMoveSpeedScaleKey().AddModifier(
