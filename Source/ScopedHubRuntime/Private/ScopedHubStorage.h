@@ -154,23 +154,46 @@ struct FScopedHubAggregatorSlot
 
 // ---- Query Facility Internal Slot Structures ----
 
+struct FScopedHubQueryTagPrefixEntry
+{
+	FGameplayTag Tag;
+	uint32 Depth = 0;
+};
+
+struct FScopedHubQueryCompiledMatcher
+{
+	int32 Priority = 0;
+	bool bFallback = false;
+	TArray<int32> ExactInt32s;
+	TArray<FScopedQueryInt32Range> Int32Ranges;
+	TArray<int64> ExactInt64s;
+	TArray<FScopedQueryInt64Range> Int64Ranges;
+	TArray<FGameplayTag> ExactTags;
+	TArray<FScopedHubQueryTagPrefixEntry> TagPrefixes;
+};
+
 struct FScopedHubQueryHandlerBox
 {
 	TFunction<bool(const FScopedValueView& Request, FScopedValue& OutResponse)> Handler;
 	bool bRevoked = false;
 };
 
-struct FScopedHubQuerySlot
+struct FScopedHubQueryHandlerEntry
 {
-	bool bHasHandler = false;
 	uint64 HandleId = 0;
 	bool bHasOwner = false;
 	FObjectKey OwnerKey;
 	TWeakObjectPtr<UObject> WeakOwner;
 	FName Reason = NAME_None;
+	FScopedHubQueryCompiledMatcher Matcher;
 	TSharedPtr<FScopedHubQueryHandlerBox> HandlerBox;
+};
 
-	bool IsEmpty() const { return !bHasHandler; }
+struct FScopedHubQuerySlot
+{
+	TArray<FScopedHubQueryHandlerEntry, TInlineAllocator<1>> Handlers;
+
+	bool IsEmpty() const { return Handlers.IsEmpty(); }
 };
 
 // ---- Unified Host Bucket & Shared Core Indexes ----
@@ -276,6 +299,7 @@ struct FScopedHubStorage
 
 	TMap<FGameplayTag, FScopedChannelSchema> ChannelSchemas;
 	TMap<FGameplayTag, FScopedQuerySchema> QuerySchemas;
+	TMap<FGameplayTag, const FProperty*> QueryRouteKeyProperties;
 	TMap<FObjectKey, FScopedHubHostBucket> HostBuckets;
 	TMap<uint64, FScopedHubHandleRecord> ActiveHandles;
 	TMap<FObjectKey, TArray<uint64>> OwnerHandles;

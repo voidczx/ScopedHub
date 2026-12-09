@@ -41,6 +41,22 @@ namespace ScopedHubQueryTestsPrivate
 	UE_DEFINE_GAMEPLAY_TAG_STATIC(Tag_Q_SchemaConflict, "ScopedHub.QueryTest.SchemaConflict");
 	UE_DEFINE_GAMEPLAY_TAG_STATIC(Tag_Q_ValAlpha, "ScopedHub.QueryTest.ValAlpha");
 	UE_DEFINE_GAMEPLAY_TAG_STATIC(Tag_Q_ValBeta, "ScopedHub.QueryTest.ValBeta");
+	UE_DEFINE_GAMEPLAY_TAG_STATIC(Tag_Q_RoutedInt32, "ScopedHub.QueryTest.RoutedInt32");
+	UE_DEFINE_GAMEPLAY_TAG_STATIC(Tag_Q_RoutedEnum, "ScopedHub.QueryTest.RoutedEnum");
+	UE_DEFINE_GAMEPLAY_TAG_STATIC(Tag_Q_RoutedInt64, "ScopedHub.QueryTest.RoutedInt64");
+	UE_DEFINE_GAMEPLAY_TAG_STATIC(Tag_Q_RoutedTag, "ScopedHub.QueryTest.RoutedTag");
+	UE_DEFINE_GAMEPLAY_TAG_STATIC(Tag_Q_RoutedStructItem, "ScopedHub.QueryTest.RoutedStructItem");
+	UE_DEFINE_GAMEPLAY_TAG_STATIC(Tag_Q_RoutedStructUid, "ScopedHub.QueryTest.RoutedStructUid");
+	UE_DEFINE_GAMEPLAY_TAG_STATIC(Tag_Q_RoutedStructKind, "ScopedHub.QueryTest.RoutedStructKind");
+	UE_DEFINE_GAMEPLAY_TAG_STATIC(Tag_Q_RoutedStructTag, "ScopedHub.QueryTest.RoutedStructTag");
+	UE_DEFINE_GAMEPLAY_TAG_STATIC(Tag_Q_RoutedBadField, "ScopedHub.QueryTest.RoutedBadField");
+	UE_DEFINE_GAMEPLAY_TAG_STATIC(Tag_Q_RoutedConflict, "ScopedHub.QueryTest.RoutedConflict");
+	UE_DEFINE_GAMEPLAY_TAG_STATIC(Tag_Q_FallbackUnkeyed, "ScopedHub.QueryTest.FallbackUnkeyed");
+	UE_DEFINE_GAMEPLAY_TAG_STATIC(Tag_Q_FallbackKeyed, "ScopedHub.QueryTest.FallbackKeyed");
+	UE_DEFINE_GAMEPLAY_TAG_STATIC(Tag_Q_CatRoot, "ScopedHub.QueryTest.Cat");
+	UE_DEFINE_GAMEPLAY_TAG_STATIC(Tag_Q_CatEquipment, "ScopedHub.QueryTest.Cat.Equipment");
+	UE_DEFINE_GAMEPLAY_TAG_STATIC(Tag_Q_CatEquipmentCore, "ScopedHub.QueryTest.Cat.Equipment.Core");
+	UE_DEFINE_GAMEPLAY_TAG_STATIC(Tag_Q_CatAccessory, "ScopedHub.QueryTest.Cat.Accessory");
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
@@ -618,6 +634,461 @@ bool FScopedHubStage2CQuerySchemaIsolationAndValueBoxTest::RunTest(const FString
 
 	Box.Reset();
 	TestTrue(TEXT("Reset clears box"), Box.IsEmpty());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FScopedHubStage2DRoutedSmallScopePrecedenceAllKeyKindsTest,
+	"ScopedHub.Stage2D.RoutedInt32EnumInt64TagAndSmallScopePrecedence",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+
+bool FScopedHubStage2DRoutedSmallScopePrecedenceAllKeyKindsTest::RunTest(const FString& Parameters)
+{
+	using namespace ScopedHubQueryTestsPrivate;
+	FTestWorldGuard Guard;
+	UScopedHubSubsystem* Hub = Guard.GetHub();
+	if (!Hub)
+	{
+		return false;
+	}
+
+	const int32 BaselineHandles = Hub->GetActiveHandleCount();
+	AActor* Host = Guard.World->SpawnActor<AActor>();
+	AActor* OwnerA = Guard.World->SpawnActor<AActor>();
+	AActor* OwnerB = Guard.World->SpawnActor<AActor>();
+
+	// 1. Int32 scalar Routed: Exact > narrow Range > wide Range > Fallback; higher Priority overrides smaller scope; Declined does NOT fall through.
+	const auto KInt32 = TScopedQueryKey<int32, int32>::MakeRouted(Tag_Q_RoutedInt32.GetTag());
+	int32 WideCalls = 0;
+	int32 NarrowCalls = 0;
+	int32 ExactCalls = 0;
+	int32 FallbackCalls = 0;
+
+	// Register intentionally out of specificity order (exact first, then wide, then fallback, then narrow) to verify order independence.
+	FScopedHubHandle HExact = KInt32.RegisterHandler(
+		Hub, Host, OwnerA,
+		FScopedQueryRouteMatcher::ExactInt32(180150, 0),
+		[&ExactCalls](int32 Req, int32& Out) -> bool
+		{
+			++ExactCalls;
+			if (Req == 180150)
+			{
+				Out = 300;
+				return true;
+			}
+			return false;
+		}, TEXT("Exact180150"));
+	FScopedHubHandle HWide = KInt32.RegisterHandler(
+		Hub, Host, OwnerA,
+		FScopedQueryRouteMatcher::RangeInt32(180000, 189999, 0),
+		[&WideCalls](int32, int32& Out) -> bool
+		{
+			++WideCalls;
+			Out = 100;
+			return true;
+		}, TEXT("WideRange"));
+	FScopedHubHandle HFallback = KInt32.RegisterHandler(
+		Hub, Host, OwnerA,
+		FScopedQueryRouteMatcher::Fallback(0),
+		[&FallbackCalls](int32, int32& Out) -> bool
+		{
+			++FallbackCalls;
+			Out = 10;
+			return true;
+		}, TEXT("Fallback"));
+	FScopedHubHandle HNarrow = KInt32.RegisterHandler(
+		Hub, Host, OwnerB,
+		FScopedQueryRouteMatcher::RangeInt32(180100, 180199, 0),
+		[&NarrowCalls](int32 Req, int32& Out) -> bool
+		{
+			++NarrowCalls;
+			if (Req == 180199)
+			{
+				return false; // Explicitly decline to verify NO fallthrough to WideRange in Routed mode.
+			}
+			Out = 200;
+			return true;
+		}, TEXT("NarrowRange"));
+
+	TestTrue(TEXT("All 4 Int32 routed handles valid"), HExact.IsValid() && HWide.IsValid() && HFallback.IsValid() && HNarrow.IsValid());
+	TestEqual(TEXT("Handler count is 4"), KInt32.GetHandlerCount(Hub, Host), 4);
+
+	int32 OutVal = 0;
+	TestTrue(TEXT("Exact 180150 wins over narrow & wide"), KInt32.TryQuery(Hub, Host, 180150, OutVal));
+	TestEqual(TEXT("Exact response 300"), OutVal, 300);
+
+	TestTrue(TEXT("Narrow range 180120 wins over wide"), KInt32.TryQuery(Hub, Host, 180120, OutVal));
+	TestEqual(TEXT("Narrow response 200"), OutVal, 200);
+
+	TestTrue(TEXT("Wide range 185000 wins over fallback"), KInt32.TryQuery(Hub, Host, 185000, OutVal));
+	TestEqual(TEXT("Wide response 100"), OutVal, 100);
+
+	TestTrue(TEXT("Unmatched 99999 hits fallback"), KInt32.TryQuery(Hub, Host, 99999, OutVal));
+	TestEqual(TEXT("Fallback response 10"), OutVal, 10);
+
+	const int32 WideBeforeDecline = WideCalls;
+	TestEqual(TEXT("Declined in Narrow does NOT fall through in Routed mode"), KInt32.Execute(Hub, Host, 180199, OutVal), EScopedQueryStatus::Declined);
+	TestEqual(TEXT("Wide handler was NOT invoked on Routed Declined"), WideCalls, WideBeforeDecline);
+
+	// Higher Priority wide range overrides Priority 0 Exact!
+	FScopedHubHandle HHighPri = KInt32.RegisterHandler(
+		Hub, Host, OwnerB,
+		FScopedQueryRouteMatcher::RangeInt32(180000, 189999, 10),
+		[](int32, int32& Out) -> bool
+		{
+			Out = 999;
+			return true;
+		}, TEXT("HighPriOverride"));
+	TestTrue(TEXT("High priority override handle valid"), HHighPri.IsValid());
+	TestTrue(TEXT("High priority overrides Exact 180150"), KInt32.TryQuery(Hub, Host, 180150, OutVal));
+	TestEqual(TEXT("High priority value 999"), OutVal, 999);
+	Hub->Revoke(HHighPri);
+
+	// 2. Enum scalar Routed (UENUM uint8 underlying)
+	const auto KEnum = TScopedQueryKey<EScopedHubTestItemKind, int32>::MakeRouted(Tag_Q_RoutedEnum.GetTag());
+	FScopedHubHandle HEnumEquip = KEnum.RegisterHandler(
+		Hub, Host, OwnerA,
+		FScopedQueryRouteMatcher::ExactEnum(EScopedHubTestItemKind::Equipment),
+		[](EScopedHubTestItemKind, int32& Out) -> bool { Out = 42; return true; });
+	FScopedHubHandle HEnumAcc = KEnum.RegisterHandler(
+		Hub, Host, OwnerB,
+		FScopedQueryRouteMatcher::ExactEnum(EScopedHubTestItemKind::Accessory),
+		[](EScopedHubTestItemKind, int32& Out) -> bool { Out = 84; return true; });
+	TestTrue(TEXT("Enum routed handles valid"), HEnumEquip.IsValid() && HEnumAcc.IsValid());
+	TestTrue(TEXT("Enum Equipment routed"), KEnum.TryQuery(Hub, Host, EScopedHubTestItemKind::Equipment, OutVal));
+	TestEqual(TEXT("Enum Equipment value"), OutVal, 42);
+	TestTrue(TEXT("Enum Accessory routed"), KEnum.TryQuery(Hub, Host, EScopedHubTestItemKind::Accessory, OutVal));
+	TestEqual(TEXT("Enum Accessory value"), OutVal, 84);
+	TestEqual(TEXT("Enum Consumable NoHandler"), KEnum.Execute(Hub, Host, EScopedHubTestItemKind::Consumable, OutVal), EScopedQueryStatus::NoHandler);
+
+	// 3. Int64 scalar Routed (including large 64-bit & signed-span ranges)
+	const auto KInt64 = TScopedQueryKey<int64, int32>::MakeRouted(Tag_Q_RoutedInt64.GetTag());
+	FScopedHubHandle HI64Wide = KInt64.RegisterHandler(
+		Hub, Host, OwnerA,
+		FScopedQueryRouteMatcher::RangeInt64(-1000000000000LL, 9000000000000LL),
+		[](int64, int32& Out) -> bool { Out = 1; return true; });
+	FScopedHubHandle HI64Narrow = KInt64.RegisterHandler(
+		Hub, Host, OwnerB,
+		FScopedQueryRouteMatcher::RangeInt64(5000000000000LL, 5000000001000LL),
+		[](int64, int32& Out) -> bool { Out = 2; return true; });
+	TestTrue(TEXT("Int64 routed handles valid"), HI64Wide.IsValid() && HI64Narrow.IsValid());
+	TestTrue(TEXT("Int64 narrow wins"), KInt64.TryQuery(Hub, Host, 5000000000500LL, OutVal));
+	TestEqual(TEXT("Int64 narrow value"), OutVal, 2);
+	TestTrue(TEXT("Int64 negative in wide wins"), KInt64.TryQuery(Hub, Host, -500000000000LL, OutVal));
+	TestEqual(TEXT("Int64 wide value"), OutVal, 1);
+
+	// 4. GameplayTag scalar Routed: ExactTag > deep TagPrefix > shallow TagPrefix > Fallback
+	const auto KTag = TScopedQueryKey<FGameplayTag, int32>::MakeRouted(Tag_Q_RoutedTag.GetTag());
+	FScopedHubHandle HTagRoot = KTag.RegisterHandler(
+		Hub, Host, OwnerA,
+		FScopedQueryRouteMatcher::TagPrefix(Tag_Q_CatRoot.GetTag()),
+		[](FGameplayTag, int32& Out) -> bool { Out = 11; return true; });
+	FScopedHubHandle HTagEquipPrefix = KTag.RegisterHandler(
+		Hub, Host, OwnerA,
+		FScopedQueryRouteMatcher::TagPrefix(Tag_Q_CatEquipment.GetTag()),
+		[](FGameplayTag, int32& Out) -> bool { Out = 22; return true; });
+	FScopedHubHandle HTagEquipExact = KTag.RegisterHandler(
+		Hub, Host, OwnerB,
+		FScopedQueryRouteMatcher::ExactTag(Tag_Q_CatEquipment.GetTag()),
+		[](FGameplayTag, int32& Out) -> bool { Out = 33; return true; });
+	FScopedHubHandle HTagFallback = KTag.RegisterHandler(
+		Hub, Host, OwnerB,
+		FScopedQueryRouteMatcher::Fallback(),
+		[](FGameplayTag, int32& Out) -> bool { Out = 44; return true; });
+	TestTrue(TEXT("Tag routed handles valid"), HTagRoot.IsValid() && HTagEquipPrefix.IsValid() && HTagEquipExact.IsValid() && HTagFallback.IsValid());
+
+	TestTrue(TEXT("ExactTag wins over same-tag TagPrefix"), KTag.TryQuery(Hub, Host, Tag_Q_CatEquipment.GetTag(), OutVal));
+	TestEqual(TEXT("ExactTag value 33"), OutVal, 33);
+	TestTrue(TEXT("Deeper TagPrefix wins for child Core"), KTag.TryQuery(Hub, Host, Tag_Q_CatEquipmentCore.GetTag(), OutVal));
+	TestEqual(TEXT("Deep TagPrefix value 22"), OutVal, 22);
+	TestTrue(TEXT("Shallow TagPrefix matches sibling Accessory"), KTag.TryQuery(Hub, Host, Tag_Q_CatAccessory.GetTag(), OutVal));
+	TestEqual(TEXT("Shallow TagPrefix value 11"), OutVal, 11);
+	TestTrue(TEXT("Empty tag falls back to Fallback"), KTag.TryQuery(Hub, Host, FGameplayTag(), OutVal));
+	TestEqual(TEXT("Fallback value 44"), OutVal, 44);
+
+	Hub->RevokeByOwner(OwnerA);
+	Hub->RevokeByOwner(OwnerB);
+	TestEqual(TEXT("All handles cleaned after RevokeByOwner"), Hub->GetActiveHandleCount(), BaselineHandles);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FScopedHubStage2DRoutedStructFieldReflectionAndSchemaTest,
+	"ScopedHub.Stage2D.RoutedStructFieldReflectionAndSchemaValidation",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+
+bool FScopedHubStage2DRoutedStructFieldReflectionAndSchemaTest::RunTest(const FString& Parameters)
+{
+	using namespace ScopedHubQueryTestsPrivate;
+	FTestWorldGuard Guard;
+	UScopedHubSubsystem* Hub = Guard.GetHub();
+	if (!Hub)
+	{
+		return false;
+	}
+
+	AActor* Host = Guard.World->SpawnActor<AActor>();
+	AActor* Owner = Guard.World->SpawnActor<AActor>();
+
+	// Struct routing by Int32, Int64, UENUM, and FGameplayTag fields
+	const auto KByItemId = TScopedQueryKey<FScopedHubTestRoutedRequest, int32>::MakeRoutedByField<int32>(
+		Tag_Q_RoutedStructItem.GetTag(), TEXT("ItemId"));
+	const auto KByUid = TScopedQueryKey<FScopedHubTestRoutedRequest, int32>::MakeRoutedByField<int64>(
+		Tag_Q_RoutedStructUid.GetTag(), TEXT("EntityUid"));
+	const auto KByKind = TScopedQueryKey<FScopedHubTestRoutedRequest, int32>::MakeRoutedByField<EScopedHubTestItemKind>(
+		Tag_Q_RoutedStructKind.GetTag(), TEXT("ItemKind"));
+	const auto KByTag = TScopedQueryKey<FScopedHubTestRoutedRequest, int32>::MakeRoutedByField<FGameplayTag>(
+		Tag_Q_RoutedStructTag.GetTag(), TEXT("CategoryTag"));
+
+	TestTrue(TEXT("ItemId field handle"), KByItemId.RegisterHandler(
+		Hub, Host, Owner, FScopedQueryRouteMatcher::RangeInt32(180000, 189999),
+		[](const FScopedHubTestRoutedRequest& Req, int32& Out) -> bool { Out = Req.ItemId + 1; return true; }).IsValid());
+	TestTrue(TEXT("Uid field handle"), KByUid.RegisterHandler(
+		Hub, Host, Owner, FScopedQueryRouteMatcher::RangeInt64(10000000000LL, 20000000000LL),
+		[](const FScopedHubTestRoutedRequest&, int32& Out) -> bool { Out = 64; return true; }).IsValid());
+	TestTrue(TEXT("Kind enum field handle"), KByKind.RegisterHandler(
+		Hub, Host, Owner, FScopedQueryRouteMatcher::ExactEnum(EScopedHubTestItemKind::Equipment),
+		[](const FScopedHubTestRoutedRequest&, int32& Out) -> bool { Out = 77; return true; }).IsValid());
+	TestTrue(TEXT("Tag field handle"), KByTag.RegisterHandler(
+		Hub, Host, Owner, FScopedQueryRouteMatcher::TagPrefix(Tag_Q_CatEquipment.GetTag()),
+		[](const FScopedHubTestRoutedRequest&, int32& Out) -> bool { Out = 88; return true; }).IsValid());
+
+	FScopedHubTestRoutedRequest Req;
+	Req.ItemId = 180005;
+	Req.EntityUid = 15000000000LL;
+	Req.ItemKind = EScopedHubTestItemKind::Equipment;
+	Req.CategoryTag = Tag_Q_CatEquipmentCore.GetTag();
+
+	int32 Out = 0;
+	TestTrue(TEXT("Struct routed by Int32 field"), KByItemId.TryQuery(Hub, Host, Req, Out) && Out == 180006);
+	TestTrue(TEXT("Struct routed by Int64 field"), KByUid.TryQuery(Hub, Host, Req, Out) && Out == 64);
+	TestTrue(TEXT("Struct routed by UENUM field"), KByKind.TryQuery(Hub, Host, Req, Out) && Out == 77);
+	TestTrue(TEXT("Struct routed by FGameplayTag field"), KByTag.TryQuery(Hub, Host, Req, Out) && Out == 88);
+
+	// Invalid field name or mismatched field type must fail schema validation!
+	const auto KMissingField = TScopedQueryKey<FScopedHubTestRoutedRequest, int32>::MakeRoutedByField<int32>(
+		Tag_Q_RoutedBadField.GetTag(), TEXT("NoSuchField"));
+	const auto KWrongTypeField = TScopedQueryKey<FScopedHubTestRoutedRequest, int32>::MakeRoutedByField<int32>(
+		Tag_Q_RoutedBadField.GetTag(), TEXT("ContextLabel"));
+	AddExpectedError(TEXT("Invalid Query schema"), EAutomationExpectedErrorFlags::Contains, 3);
+	TestFalse(TEXT("Missing RouteKeyField rejected"), KMissingField.RegisterSchema(Hub));
+	TestFalse(TEXT("Wrong type RouteKeyField rejected"), KWrongTypeField.RegisterSchema(Hub));
+	TestEqual(TEXT("Execute with invalid schema returns Invalid"), KMissingField.Execute(Hub, Host, Req, Out), EScopedQueryStatus::Invalid);
+
+	// Schema mismatch (Exclusive key querying a Routed channel) must fail loudly!
+	const TScopedQueryKey<FScopedHubTestRoutedRequest, int32> KWrongMode(Tag_Q_RoutedStructItem.GetTag());
+	AddExpectedError(TEXT("Schema mismatch"), EAutomationExpectedErrorFlags::Contains, 1);
+	TestEqual(TEXT("Exclusive key on Routed channel returns Invalid"), KWrongMode.Execute(Hub, Host, Req, Out), EScopedQueryStatus::Invalid);
+
+	Hub->RevokeByOwner(Owner);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FScopedHubStage2DRoutedConflictRejectionAndPartialRevokeTest,
+	"ScopedHub.Stage2D.RoutedConflictRejectionAndPartialOwnerRevoke",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+
+bool FScopedHubStage2DRoutedConflictRejectionAndPartialRevokeTest::RunTest(const FString& Parameters)
+{
+	using namespace ScopedHubQueryTestsPrivate;
+	FTestWorldGuard Guard;
+	UScopedHubSubsystem* Hub = Guard.GetHub();
+	if (!Hub)
+	{
+		return false;
+	}
+
+	AActor* Host = Guard.World->SpawnActor<AActor>();
+	UScopedHubTestComponent* CompA = NewObject<UScopedHubTestComponent>(Host);
+	CompA->RegisterComponent();
+	UScopedHubTestComponent* CompB = NewObject<UScopedHubTestComponent>(Host);
+	CompB->RegisterComponent();
+
+	const auto KInt32 = TScopedQueryKey<int32, int32>::MakeRouted(Tag_Q_RoutedConflict.GetTag());
+
+	FScopedHubHandle HA = KInt32.RegisterHandler(
+		Hub, Host, CompA,
+		FScopedQueryRouteMatcher::RangeInt32(100, 200, 0),
+		[](int32, int32& Out) -> bool { Out = 1; return true; }, TEXT("CompA_100_200"));
+	FScopedHubHandle HExact = KInt32.RegisterHandler(
+		Hub, Host, CompA,
+		FScopedQueryRouteMatcher::ExactInt32(150, 0),
+		[](int32, int32& Out) -> bool { Out = 2; return true; }, TEXT("CompA_Exact150"));
+	FScopedHubHandle HFallback = KInt32.RegisterHandler(
+		Hub, Host, CompB,
+		FScopedQueryRouteMatcher::Fallback(0),
+		[](int32, int32& Out) -> bool { Out = 3; return true; }, TEXT("CompB_Fallback"));
+	TestTrue(TEXT("Baseline non-conflicting routes valid"), HA.IsValid() && HExact.IsValid() && HFallback.IsValid());
+
+	// All 5 same-priority conflict classes must be rejected:
+	AddExpectedError(TEXT("conflict at Priority=0"), EAutomationExpectedErrorFlags::Contains, 5);
+	TestFalse(TEXT("Identical range [100,200] rejected"), KInt32.RegisterHandler(
+		Hub, Host, CompB, FScopedQueryRouteMatcher::RangeInt32(100, 200, 0),
+		[](int32, int32& Out) -> bool { Out = 9; return true; }).IsValid());
+	TestFalse(TEXT("Partial crossing range [150,250] rejected"), KInt32.RegisterHandler(
+		Hub, Host, CompB, FScopedQueryRouteMatcher::RangeInt32(150, 250, 0),
+		[](int32, int32& Out) -> bool { Out = 9; return true; }).IsValid());
+	TestFalse(TEXT("Duplicate Exact(150) rejected"), KInt32.RegisterHandler(
+		Hub, Host, CompB, FScopedQueryRouteMatcher::ExactInt32(150, 0),
+		[](int32, int32& Out) -> bool { Out = 9; return true; }).IsValid());
+	TestFalse(TEXT("Degenerate Range[150,150] vs Exact(150) rejected"), KInt32.RegisterHandler(
+		Hub, Host, CompB, FScopedQueryRouteMatcher::RangeInt32(150, 150, 0),
+		[](int32, int32& Out) -> bool { Out = 9; return true; }).IsValid());
+	TestFalse(TEXT("Duplicate Fallback rejected in Routed mode"), KInt32.RegisterHandler(
+		Hub, Host, CompA, FScopedQueryRouteMatcher::Fallback(0),
+		[](int32, int32& Out) -> bool { Out = 9; return true; }).IsValid());
+
+	// Strictly nested range [110,120] and different priority [100,200] MUST succeed.
+	FScopedHubHandle HNested = KInt32.RegisterHandler(
+		Hub, Host, CompB, FScopedQueryRouteMatcher::RangeInt32(110, 120, 0),
+		[](int32, int32& Out) -> bool { Out = 4; return true; }, TEXT("CompB_Nested"));
+	TestTrue(TEXT("Strictly nested range [110,120] allowed"), HNested.IsValid());
+
+	// RevokeByOwner(CompA) removes ONLY CompA's entries while CompB's Nested & Fallback survive!
+	Hub->RevokeByOwner(CompA);
+	TestEqual(TEXT("CompB's 2 handlers remain active"), KInt32.GetHandlerCount(Hub, Host), 2);
+	int32 Out = 0;
+	TestTrue(TEXT("CompB Nested still serves 115"), KInt32.TryQuery(Hub, Host, 115, Out) && Out == 4);
+	TestTrue(TEXT("150 now falls to CompB Fallback"), KInt32.TryQuery(Hub, Host, 150, Out) && Out == 3);
+
+	// Stale dead-owner eviction on Routed slot: unregister CompB without explicit Revoke, then CompA reclaims [110,120]!
+	CompB->UnregisterComponent();
+	AddExpectedMessagePlain(TEXT("Evicting stale dead-owner Query handler"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
+	FScopedHubHandle HReclaim = KInt32.RegisterHandler(
+		Hub, Host, CompA, FScopedQueryRouteMatcher::RangeInt32(110, 120, 0),
+		[](int32, int32& OutVal) -> bool { OutVal = 55; return true; }, TEXT("CompA_Reclaim"));
+	TestTrue(TEXT("CompA reclaimed [110,120] after stale CompB eviction"), HReclaim.IsValid());
+	TestTrue(TEXT("Reclaimed handler serves 115"), KInt32.TryQuery(Hub, Host, 115, Out) && Out == 55);
+
+	Hub->RevokeByOwner(CompA);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FScopedHubStage2DFallbackChainPriorityAndReentrancyTest,
+	"ScopedHub.Stage2D.FallbackChainPriorityFallthroughAndReentrancy",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+
+bool FScopedHubStage2DFallbackChainPriorityAndReentrancyTest::RunTest(const FString& Parameters)
+{
+	using namespace ScopedHubQueryTestsPrivate;
+	FTestWorldGuard Guard;
+	UScopedHubSubsystem* Hub = Guard.GetHub();
+	if (!Hub)
+	{
+		return false;
+	}
+
+	AActor* Host = Guard.World->SpawnActor<AActor>();
+	AActor* OwnerA = Guard.World->SpawnActor<AActor>();
+	AActor* OwnerB = Guard.World->SpawnActor<AActor>();
+
+	// 1. Unkeyed FallbackChain: Priority desc, HandleId desc tie-break, Declined falls through, Handled short-circuits.
+	const auto KUnkeyed = TScopedQueryKey<int32, int32>::MakeFallbackChain(Tag_Q_FallbackUnkeyed.GetTag());
+	TArray<int32> Order;
+
+	FScopedHubHandle HLow = KUnkeyed.RegisterHandler(
+		Hub, Host, OwnerA, FScopedQueryRouteMatcher::Fallback(0),
+		[&Order](int32 Req, int32& Out) -> bool
+		{
+			Order.Add(1);
+			if (Req == 1)
+			{
+				Out = 101;
+				return true;
+			}
+			return false;
+		});
+	FScopedHubHandle HLowNewer = KUnkeyed.RegisterHandler(
+		Hub, Host, OwnerB, FScopedQueryRouteMatcher::Fallback(0),
+		[&Order](int32 Req, int32& Out) -> bool
+		{
+			Order.Add(2);
+			if (Req == 2)
+			{
+				Out = 202;
+				return true;
+			}
+			return false;
+		});
+	FScopedHubHandle HHigh = KUnkeyed.RegisterHandler(
+		Hub, Host, OwnerA, FScopedQueryRouteMatcher::Fallback(10),
+		[&Order](int32 Req, int32& Out) -> bool
+		{
+			Order.Add(3);
+			if (Req == 3)
+			{
+				Out = 303;
+				return true;
+			}
+			return false;
+		});
+	TestTrue(TEXT("FallbackChain handles valid"), HLow.IsValid() && HLowNewer.IsValid() && HHigh.IsValid());
+
+	int32 Out = 0;
+	// Request 3 handled by HHigh -> short-circuits (HLowNewer & HLow NOT invoked!)
+	Order.Reset();
+	TestTrue(TEXT("Req 3 handled by high priority"), KUnkeyed.TryQuery(Hub, Host, 3, Out) && Out == 303);
+	TestEqual(TEXT("Short-circuited after 1 call"), Order.Num(), 1);
+	TestEqual(TEXT("Only HHigh ran"), Order[0], 3);
+
+	// Request 1 declines HHigh(3) -> declines HLowNewer(2) -> handled by HLow(1)
+	Order.Reset();
+	TestTrue(TEXT("Req 1 fell through to HLow"), KUnkeyed.TryQuery(Hub, Host, 1, Out) && Out == 101);
+	TestEqual(TEXT("3 calls in Priority desc / HandleId desc order"), Order.Num(), 3);
+	if (Order.Num() == 3)
+	{
+		TestEqual(TEXT("First HHigh"), Order[0], 3);
+		TestEqual(TEXT("Second HLowNewer"), Order[1], 2);
+		TestEqual(TEXT("Third HLow"), Order[2], 1);
+	}
+
+	// Request 999 declined by all -> Declined
+	Order.Reset();
+	TestEqual(TEXT("All declined returns Declined"), KUnkeyed.Execute(Hub, Host, 999, Out), EScopedQueryStatus::Declined);
+	TestEqual(TEXT("All 3 candidates tried"), Order.Num(), 3);
+
+	// 2. Keyed FallbackChain with re-entrant revocation: Handler #1 revokes Handler #2 mid-chain and declines -> Handler #2 skipped cleanly!
+	const auto KKeyed = TScopedQueryKey<FScopedHubTestRoutedRequest, int32>::MakeKeyedFallbackChainByField<int32>(
+		Tag_Q_FallbackKeyed.GetTag(), TEXT("ItemId"));
+	FScopedHubHandle HMid;
+	int32 MidCalls = 0;
+	int32 BroadCalls = 0;
+
+	FScopedHubHandle HBroad = KKeyed.RegisterHandler(
+		Hub, Host, OwnerA, FScopedQueryRouteMatcher::RangeInt32(100, 200, 0),
+		[&BroadCalls](const FScopedHubTestRoutedRequest&, int32& OutVal) -> bool
+		{
+			++BroadCalls;
+			OutVal = 777;
+			return true;
+		});
+	HMid = KKeyed.RegisterHandler(
+		Hub, Host, OwnerB, FScopedQueryRouteMatcher::RangeInt32(110, 150, 0),
+		[&MidCalls](const FScopedHubTestRoutedRequest&, int32& OutVal) -> bool
+		{
+			++MidCalls;
+			OutVal = 666;
+			return true;
+		});
+	FScopedHubHandle HExactRevoker = KKeyed.RegisterHandler(
+		Hub, Host, OwnerA, FScopedQueryRouteMatcher::ExactInt32(120, 0),
+		[Hub, &HMid](const FScopedHubTestRoutedRequest&, int32&) -> bool
+		{
+			Hub->Revoke(HMid);
+			return false; // Decline -> must skip revoked HMid and fall through to HBroad!
+		});
+	TestTrue(TEXT("Keyed FallbackChain handles valid"), HBroad.IsValid() && HMid.IsValid() && HExactRevoker.IsValid());
+
+	FScopedHubTestRoutedRequest Req;
+	Req.ItemId = 120;
+	TestTrue(TEXT("Mid-chain revoked handler skipped cleanly, broad handled"), KKeyed.TryQuery(Hub, Host, Req, Out) && Out == 777);
+	TestEqual(TEXT("Revoked Mid handler never called"), MidCalls, 0);
+	TestEqual(TEXT("Broad handler called once"), BroadCalls, 1);
+
+	Hub->RevokeByOwner(OwnerA);
+	Hub->RevokeByOwner(OwnerB);
 	return true;
 }
 

@@ -27,6 +27,52 @@ namespace ScopedHubQueryKeysPrivate
 	};
 
 	template<typename T>
+	struct TIsScopedQueryScalarOrObject
+	{
+		static constexpr bool Value = std::is_void_v<T>
+			|| std::is_same_v<T, bool>
+			|| std::is_same_v<T, int32>
+			|| std::is_same_v<T, int64>
+			|| std::is_same_v<T, double>
+			|| std::is_same_v<T, float>
+			|| std::is_same_v<T, FGameplayTag>
+			|| std::is_enum_v<T>
+			|| TIsUObjectPointer<T>::Value;
+	};
+
+	template<typename T>
+	struct TScopedQueryRouteKeyTraits
+	{
+		static constexpr EScopedQueryRouteKeyKind GetRouteKeyKind()
+		{
+			if constexpr (std::is_same_v<T, int32>)
+			{
+				return EScopedQueryRouteKeyKind::Int32;
+			}
+			else if constexpr (std::is_same_v<T, int64>)
+			{
+				return EScopedQueryRouteKeyKind::Int64;
+			}
+			else if constexpr (std::is_same_v<T, FGameplayTag>)
+			{
+				return EScopedQueryRouteKeyKind::GameplayTag;
+			}
+			else if constexpr (std::is_enum_v<T>)
+			{
+				return sizeof(T) <= sizeof(int32)
+					? EScopedQueryRouteKeyKind::Int32
+					: EScopedQueryRouteKeyKind::Int64;
+			}
+			else
+			{
+				return EScopedQueryRouteKeyKind::None;
+			}
+		}
+
+		static constexpr bool IsRoutable = GetRouteKeyKind() != EScopedQueryRouteKeyKind::None;
+	};
+
+	template<typename T>
 	struct TQueryArgType
 	{
 		using Type = std::conditional_t<
@@ -36,6 +82,7 @@ namespace ScopedHubQueryKeysPrivate
 			|| std::is_same_v<T, double>
 			|| std::is_same_v<T, float>
 			|| std::is_same_v<T, FGameplayTag>
+			|| std::is_enum_v<T>
 			|| TIsUObjectPointer<T>::Value,
 			T,
 			const T&>;
@@ -76,6 +123,12 @@ namespace ScopedHubQueryKeysPrivate
 			{
 				return EScopedValueKind::GameplayTag;
 			}
+			else if constexpr (std::is_enum_v<T>)
+			{
+				return sizeof(T) <= sizeof(int32)
+					? EScopedValueKind::Int32
+					: EScopedValueKind::Int64;
+			}
 			else if constexpr (TIsUObjectPointer<T>::Value)
 			{
 				return EScopedValueKind::WeakObject;
@@ -88,14 +141,7 @@ namespace ScopedHubQueryKeysPrivate
 
 		static const UScriptStruct* GetStructType()
 		{
-			if constexpr (!std::is_void_v<T>
-				&& !std::is_same_v<T, bool>
-				&& !std::is_same_v<T, int32>
-				&& !std::is_same_v<T, int64>
-				&& !std::is_same_v<T, double>
-				&& !std::is_same_v<T, float>
-				&& !std::is_same_v<T, FGameplayTag>
-				&& !TIsUObjectPointer<T>::Value)
+			if constexpr (!TIsScopedQueryScalarOrObject<T>::Value)
 			{
 				return TBaseStructure<T>::Get();
 			}
@@ -131,6 +177,17 @@ namespace ScopedHubQueryKeysPrivate
 			else if constexpr (std::is_same_v<U, FGameplayTag>)
 			{
 				return FScopedValue::MakeTag(Value);
+			}
+			else if constexpr (std::is_enum_v<U>)
+			{
+				if constexpr (sizeof(U) <= sizeof(int32))
+				{
+					return FScopedValue::MakeInt32(static_cast<int32>(Value));
+				}
+				else
+				{
+					return FScopedValue::MakeInt64(static_cast<int64>(Value));
+				}
 			}
 			else if constexpr (TIsUObjectPointer<U>::Value)
 			{
@@ -199,6 +256,27 @@ namespace ScopedHubQueryKeysPrivate
 				OutValue = View.AsTag();
 				return true;
 			}
+			else if constexpr (std::is_enum_v<U>)
+			{
+				if constexpr (sizeof(U) <= sizeof(int32))
+				{
+					if (View.Kind != EScopedValueKind::Int32)
+					{
+						return false;
+					}
+					OutValue = static_cast<U>(View.AsInt32());
+					return true;
+				}
+				else
+				{
+					if (View.Kind != EScopedValueKind::Int64)
+					{
+						return false;
+					}
+					OutValue = static_cast<U>(View.AsInt64());
+					return true;
+				}
+			}
 			else if constexpr (TIsUObjectPointer<U>::Value)
 			{
 				if (View.Kind != EScopedValueKind::WeakObject)
@@ -252,6 +330,29 @@ namespace ScopedHubQueryKeysPrivate
 			{
 				return Value.TryGetTag(OutValue);
 			}
+			else if constexpr (std::is_enum_v<U>)
+			{
+				if constexpr (sizeof(U) <= sizeof(int32))
+				{
+					int32 Raw = 0;
+					if (!Value.TryGetInt32(Raw))
+					{
+						return false;
+					}
+					OutValue = static_cast<U>(Raw);
+					return true;
+				}
+				else
+				{
+					int64 Raw = 0;
+					if (!Value.TryGetInt64(Raw))
+					{
+						return false;
+					}
+					OutValue = static_cast<U>(Raw);
+					return true;
+				}
+			}
 			else if constexpr (TIsUObjectPointer<U>::Value)
 			{
 				UObject* RawObj = nullptr;
@@ -272,15 +373,10 @@ namespace ScopedHubQueryKeysPrivate
 }
 
 /**
- * Compile-time strongly-typed key for a synchronous 1-to-1 Query / Invoke channel (Query facility).
- * Pure Tag + (TRequest -> TResponse) contract carrying zero business defaults.
+ * Compile-time strongly-typed key for a synchronous single-winner Query / Invoke channel (Query facility).
+ * Supports Exclusive (default 1-to-1), Routed (static-keyed narrowest-scope unique dispatch), and
+ * FallbackChain (priority-ordered chain with Declined fallthrough and first-Handled short-circuit).
  * Optional THost (defaults to UObject) constrains the Host pointer type at compile time with zero runtime overhead.
- *
- * Supported combinations:
- * - TScopedQueryKey<void, TResponse, THost>: parameterless Query returning TResponse
- * - TScopedQueryKey<TRequest, TResponse, THost>: parameterized Query returning TResponse
- * - TScopedQueryKey<void, void, THost>: parameterless synchronous Invoke (Handled / Declined / NoHandler)
- * - TScopedQueryKey<TRequest, void, THost>: parameterized synchronous Invoke (Handled / Declined / NoHandler)
  */
 template<typename TRequest, typename TResponse, typename THost = UObject>
 struct TScopedQueryKey
@@ -291,11 +387,96 @@ struct TScopedQueryKey
 	using RequestArgType = typename ScopedHubQueryKeysPrivate::TQueryArgType<TRequest>::Type;
 
 	FGameplayTag Tag;
+	EScopedQueryDispatchMode DispatchMode = EScopedQueryDispatchMode::Exclusive;
+	EScopedQueryRouteKeyKind RouteKeyKind = EScopedQueryRouteKeyKind::None;
+	FName RouteKeyField = NAME_None;
 
 	TScopedQueryKey() = default;
 	explicit TScopedQueryKey(FGameplayTag InTag)
 		: Tag(InTag)
 	{
+	}
+
+	TScopedQueryKey(
+		FGameplayTag InTag,
+		EScopedQueryDispatchMode InDispatchMode,
+		EScopedQueryRouteKeyKind InRouteKeyKind = EScopedQueryRouteKeyKind::None,
+		FName InRouteKeyField = NAME_None)
+		: Tag(InTag)
+		, DispatchMode(InDispatchMode)
+		, RouteKeyKind(InRouteKeyKind)
+		, RouteKeyField(InRouteKeyField)
+	{
+	}
+
+	/** Creates a Routed key whose scalar TRequest (int32 / enum / int64 / FGameplayTag) acts directly as the route key. */
+	static TScopedQueryKey MakeRouted(FGameplayTag InTag)
+	{
+		static_assert(
+			ScopedHubQueryKeysPrivate::TScopedQueryRouteKeyTraits<TRequest>::IsRoutable,
+			"TScopedQueryKey::MakeRouted requires scalar TRequest of type int32, enum, int64, or FGameplayTag. For USTRUCT requests, use MakeRoutedByField<TField>.");
+		return TScopedQueryKey(
+			InTag,
+			EScopedQueryDispatchMode::Routed,
+			ScopedHubQueryKeysPrivate::TScopedQueryRouteKeyTraits<TRequest>::GetRouteKeyKind(),
+			NAME_None);
+	}
+
+	/** Creates a Routed key extracting route key UPROPERTY InFieldName (of type TField) from USTRUCT TRequest. */
+	template<typename TField>
+	static TScopedQueryKey MakeRoutedByField(FGameplayTag InTag, FName InFieldName)
+	{
+		static_assert(
+			!ScopedHubQueryKeysPrivate::TIsScopedQueryScalarOrObject<TRequest>::Value,
+			"TScopedQueryKey::MakeRoutedByField requires TRequest to be a UScriptStruct.");
+		static_assert(
+			ScopedHubQueryKeysPrivate::TScopedQueryRouteKeyTraits<TField>::IsRoutable,
+			"TScopedQueryKey::MakeRoutedByField<TField> requires TField to be int32, enum, int64, or FGameplayTag.");
+		return TScopedQueryKey(
+			InTag,
+			EScopedQueryDispatchMode::Routed,
+			ScopedHubQueryKeysPrivate::TScopedQueryRouteKeyTraits<TField>::GetRouteKeyKind(),
+			InFieldName);
+	}
+
+	/** Creates an unkeyed FallbackChain key (priority-ordered chain with Declined fallthrough). */
+	static TScopedQueryKey MakeFallbackChain(FGameplayTag InTag)
+	{
+		return TScopedQueryKey(
+			InTag,
+			EScopedQueryDispatchMode::FallbackChain,
+			EScopedQueryRouteKeyKind::None,
+			NAME_None);
+	}
+
+	/** Creates a FallbackChain key with built-in scalar route pre-filtering on TRequest (int32 / enum / int64 / FGameplayTag). */
+	static TScopedQueryKey MakeKeyedFallbackChain(FGameplayTag InTag)
+	{
+		static_assert(
+			ScopedHubQueryKeysPrivate::TScopedQueryRouteKeyTraits<TRequest>::IsRoutable,
+			"TScopedQueryKey::MakeKeyedFallbackChain requires scalar TRequest of type int32, enum, int64, or FGameplayTag.");
+		return TScopedQueryKey(
+			InTag,
+			EScopedQueryDispatchMode::FallbackChain,
+			ScopedHubQueryKeysPrivate::TScopedQueryRouteKeyTraits<TRequest>::GetRouteKeyKind(),
+			NAME_None);
+	}
+
+	/** Creates a FallbackChain key extracting route key UPROPERTY InFieldName (of type TField) from USTRUCT TRequest. */
+	template<typename TField>
+	static TScopedQueryKey MakeKeyedFallbackChainByField(FGameplayTag InTag, FName InFieldName)
+	{
+		static_assert(
+			!ScopedHubQueryKeysPrivate::TIsScopedQueryScalarOrObject<TRequest>::Value,
+			"TScopedQueryKey::MakeKeyedFallbackChainByField requires TRequest to be a UScriptStruct.");
+		static_assert(
+			ScopedHubQueryKeysPrivate::TScopedQueryRouteKeyTraits<TField>::IsRoutable,
+			"TScopedQueryKey::MakeKeyedFallbackChainByField<TField> requires TField to be int32, enum, int64, or FGameplayTag.");
+		return TScopedQueryKey(
+			InTag,
+			EScopedQueryDispatchMode::FallbackChain,
+			ScopedHubQueryKeysPrivate::TScopedQueryRouteKeyTraits<TField>::GetRouteKeyKind(),
+			InFieldName);
 	}
 
 	bool IsValid() const { return Tag.IsValid(); }
@@ -307,6 +488,9 @@ struct TScopedQueryKey
 		Schema.RequestStructType = ScopedHubQueryKeysPrivate::TScopedQueryTypeTraits<TRequest>::GetStructType();
 		Schema.ResponseKind = ScopedHubQueryKeysPrivate::TScopedQueryTypeTraits<TResponse>::GetKind();
 		Schema.ResponseStructType = ScopedHubQueryKeysPrivate::TScopedQueryTypeTraits<TResponse>::GetStructType();
+		Schema.DispatchMode = DispatchMode;
+		Schema.RouteKeyKind = RouteKeyKind;
+		Schema.RouteKeyField = RouteKeyField;
 		return Schema;
 	}
 
@@ -322,6 +506,13 @@ struct TScopedQueryKey
 		return Hub ? Hub->TryGetQueryHandlerInfo(Host, Tag, OutInfo) : false;
 	}
 
+	/** Diagnostic live handler count lookup (intended for tests & tooling). */
+	int32 GetHandlerCount(FConstScopedHubRef Hub, THost* Host) const
+	{
+		static_assert(std::is_base_of_v<UObject, THost>, "TScopedQueryKey THost must derive from UObject.");
+		return Hub ? Hub->GetQueryHandlerCount(Host, Tag) : 0;
+	}
+
 	// ---- Case 1: void -> void (Parameterless Invoke) ----
 
 	template<typename R = TRequest, typename V = TResponse, std::enable_if_t<std::is_void_v<R> && std::is_void_v<V>, int> = 0>
@@ -329,6 +520,18 @@ struct TScopedQueryKey
 		FScopedHubRef Hub,
 		THost* Host,
 		UObject* Owner,
+		TFunction<bool()>&& Handler,
+		FName Reason = NAME_None) const
+	{
+		return RegisterHandler(Hub, Host, Owner, FScopedQueryRouteMatcher(), MoveTemp(Handler), Reason);
+	}
+
+	template<typename R = TRequest, typename V = TResponse, std::enable_if_t<std::is_void_v<R> && std::is_void_v<V>, int> = 0>
+	FScopedHubHandle RegisterHandler(
+		FScopedHubRef Hub,
+		THost* Host,
+		UObject* Owner,
+		const FScopedQueryRouteMatcher& RouteMatcher,
 		TFunction<bool()>&& Handler,
 		FName Reason = NAME_None) const
 	{
@@ -342,6 +545,7 @@ struct TScopedQueryKey
 			Tag,
 			GetSchema(),
 			Owner,
+			RouteMatcher,
 			[Callback = MoveTemp(Handler)](const FScopedValueView&, FScopedValue& OutValue) -> bool
 			{
 				OutValue.Reset();
@@ -359,7 +563,7 @@ struct TScopedQueryKey
 			return EScopedQueryStatus::Invalid;
 		}
 		FScopedValue DummyOut;
-		return Hub->ExecuteQueryRaw(Host, Tag, FScopedValue(), EScopedValueKind::Empty, nullptr, DummyOut);
+		return Hub->ExecuteQueryRaw(Host, Tag, GetSchema(), FScopedValue(), DummyOut);
 	}
 
 	template<typename R = TRequest, typename V = TResponse, std::enable_if_t<std::is_void_v<R> && std::is_void_v<V>, int> = 0>
@@ -378,6 +582,18 @@ struct TScopedQueryKey
 		TFunction<bool(typename ScopedHubQueryKeysPrivate::TNonDeduced<V>::Type&)>&& Handler,
 		FName Reason = NAME_None) const
 	{
+		return RegisterHandler(Hub, Host, Owner, FScopedQueryRouteMatcher(), MoveTemp(Handler), Reason);
+	}
+
+	template<typename R = TRequest, typename V = TResponse, std::enable_if_t<std::is_void_v<R> && !std::is_void_v<V>, int> = 0>
+	FScopedHubHandle RegisterHandler(
+		FScopedHubRef Hub,
+		THost* Host,
+		UObject* Owner,
+		const FScopedQueryRouteMatcher& RouteMatcher,
+		TFunction<bool(typename ScopedHubQueryKeysPrivate::TNonDeduced<V>::Type&)>&& Handler,
+		FName Reason = NAME_None) const
+	{
 		static_assert(std::is_base_of_v<UObject, THost>, "TScopedQueryKey THost must derive from UObject.");
 		if (!Hub || !Handler)
 		{
@@ -388,6 +604,7 @@ struct TScopedQueryKey
 			Tag,
 			GetSchema(),
 			Owner,
+			RouteMatcher,
 			[Callback = MoveTemp(Handler)](const FScopedValueView&, FScopedValue& OutValue) -> bool
 			{
 				V TypedOut{};
@@ -416,9 +633,8 @@ struct TScopedQueryKey
 		const EScopedQueryStatus Status = Hub->ExecuteQueryRaw(
 			Host,
 			Tag,
+			GetSchema(),
 			FScopedValue(),
-			ScopedHubQueryKeysPrivate::TScopedQueryTypeTraits<V>::GetKind(),
-			ScopedHubQueryKeysPrivate::TScopedQueryTypeTraits<V>::GetStructType(),
 			RawOut);
 		if (Status == EScopedQueryStatus::Handled)
 		{
@@ -449,6 +665,18 @@ struct TScopedQueryKey
 		TFunction<bool(typename ScopedHubQueryKeysPrivate::TQueryArgType<R>::Type)>&& Handler,
 		FName Reason = NAME_None) const
 	{
+		return RegisterHandler(Hub, Host, Owner, FScopedQueryRouteMatcher(), MoveTemp(Handler), Reason);
+	}
+
+	template<typename R = TRequest, typename V = TResponse, std::enable_if_t<!std::is_void_v<R> && std::is_void_v<V>, int> = 0>
+	FScopedHubHandle RegisterHandler(
+		FScopedHubRef Hub,
+		THost* Host,
+		UObject* Owner,
+		const FScopedQueryRouteMatcher& RouteMatcher,
+		TFunction<bool(typename ScopedHubQueryKeysPrivate::TQueryArgType<R>::Type)>&& Handler,
+		FName Reason = NAME_None) const
+	{
 		static_assert(std::is_base_of_v<UObject, THost>, "TScopedQueryKey THost must derive from UObject.");
 		if (!Hub || !Handler)
 		{
@@ -459,16 +687,11 @@ struct TScopedQueryKey
 			Tag,
 			GetSchema(),
 			Owner,
+			RouteMatcher,
 			[Callback = MoveTemp(Handler)](const FScopedValueView& View, FScopedValue& OutValue) -> bool
 			{
 				OutValue.Reset();
-				if constexpr (!std::is_same_v<R, bool>
-					&& !std::is_same_v<R, int32>
-					&& !std::is_same_v<R, int64>
-					&& !std::is_same_v<R, double>
-					&& !std::is_same_v<R, float>
-					&& !std::is_same_v<R, FGameplayTag>
-					&& !ScopedHubQueryKeysPrivate::TIsUObjectPointer<R>::Value)
+				if constexpr (!ScopedHubQueryKeysPrivate::TIsScopedQueryScalarOrObject<R>::Value)
 				{
 					if (View.Kind != EScopedValueKind::InstancedStruct || View.GetStructType() != TBaseStructure<R>::Get())
 					{
@@ -505,9 +728,8 @@ struct TScopedQueryKey
 		return Hub->ExecuteQueryRaw(
 			Host,
 			Tag,
+			GetSchema(),
 			ScopedHubQueryKeysPrivate::TScopedQueryTypeTraits<R>::Pack(Request),
-			EScopedValueKind::Empty,
-			nullptr,
 			DummyOut);
 	}
 
@@ -530,6 +752,18 @@ struct TScopedQueryKey
 		TFunction<bool(typename ScopedHubQueryKeysPrivate::TQueryArgType<R>::Type, typename ScopedHubQueryKeysPrivate::TNonDeduced<V>::Type&)>&& Handler,
 		FName Reason = NAME_None) const
 	{
+		return RegisterHandler(Hub, Host, Owner, FScopedQueryRouteMatcher(), MoveTemp(Handler), Reason);
+	}
+
+	template<typename R = TRequest, typename V = TResponse, std::enable_if_t<!std::is_void_v<R> && !std::is_void_v<V>, int> = 0>
+	FScopedHubHandle RegisterHandler(
+		FScopedHubRef Hub,
+		THost* Host,
+		UObject* Owner,
+		const FScopedQueryRouteMatcher& RouteMatcher,
+		TFunction<bool(typename ScopedHubQueryKeysPrivate::TQueryArgType<R>::Type, typename ScopedHubQueryKeysPrivate::TNonDeduced<V>::Type&)>&& Handler,
+		FName Reason = NAME_None) const
+	{
 		static_assert(std::is_base_of_v<UObject, THost>, "TScopedQueryKey THost must derive from UObject.");
 		if (!Hub || !Handler)
 		{
@@ -540,17 +774,12 @@ struct TScopedQueryKey
 			Tag,
 			GetSchema(),
 			Owner,
+			RouteMatcher,
 			[Callback = MoveTemp(Handler)](const FScopedValueView& View, FScopedValue& OutValue) -> bool
 			{
 				V TypedOut{};
 				bool bHandled = false;
-				if constexpr (!std::is_same_v<R, bool>
-					&& !std::is_same_v<R, int32>
-					&& !std::is_same_v<R, int64>
-					&& !std::is_same_v<R, double>
-					&& !std::is_same_v<R, float>
-					&& !std::is_same_v<R, FGameplayTag>
-					&& !ScopedHubQueryKeysPrivate::TIsUObjectPointer<R>::Value)
+				if constexpr (!ScopedHubQueryKeysPrivate::TIsScopedQueryScalarOrObject<R>::Value)
 				{
 					if (View.Kind != EScopedValueKind::InstancedStruct || View.GetStructType() != TBaseStructure<R>::Get())
 					{
@@ -599,9 +828,8 @@ struct TScopedQueryKey
 		const EScopedQueryStatus Status = Hub->ExecuteQueryRaw(
 			Host,
 			Tag,
+			GetSchema(),
 			ScopedHubQueryKeysPrivate::TScopedQueryTypeTraits<R>::Pack(Request),
-			ScopedHubQueryKeysPrivate::TScopedQueryTypeTraits<V>::GetKind(),
-			ScopedHubQueryKeysPrivate::TScopedQueryTypeTraits<V>::GetStructType(),
 			RawOut);
 		if (Status == EScopedQueryStatus::Handled)
 		{

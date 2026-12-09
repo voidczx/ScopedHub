@@ -722,7 +722,7 @@ public:
 			: FScopedHubHandle();
 	}
 
-	// ---- Query Facility: Synchronous 1-to-1 Query / Invoke (Pure-UE Raw ABI) ----
+	// ---- Query Facility: Synchronous Single-Winner Query / Invoke (Pure-UE Raw ABI) ----
 
 	FScopedHubHandle RegisterQueryHandlerRaw(
 		UObject* Host,
@@ -734,6 +734,20 @@ public:
 	{
 		return Domain
 			? Domain->RegisterQueryHandlerRaw(Host, Channel, ExpectedSchema, Owner, MoveTemp(Handler), Reason)
+			: FScopedHubHandle();
+	}
+
+	FScopedHubHandle RegisterQueryHandlerRaw(
+		UObject* Host,
+		FGameplayTag Channel,
+		const FScopedQuerySchema& ExpectedSchema,
+		UObject* Owner,
+		const FScopedQueryRouteMatcher& RouteMatcher,
+		TFunction<bool(const FScopedValueView& Request, FScopedValue& OutResponse)>&& Handler,
+		FName Reason = NAME_None)
+	{
+		return Domain
+			? Domain->RegisterQueryHandlerRaw(Host, Channel, ExpectedSchema, Owner, RouteMatcher, MoveTemp(Handler), Reason)
 			: FScopedHubHandle();
 	}
 
@@ -750,11 +764,28 @@ public:
 			: EScopedQueryStatus::Invalid;
 	}
 
+	EScopedQueryStatus ExecuteQueryRaw(
+		UObject* Host,
+		FGameplayTag Channel,
+		const FScopedQuerySchema& ExpectedSchema,
+		const FScopedValue& Request,
+		FScopedValue& OutResponse)
+	{
+		return Domain
+			? Domain->ExecuteQueryRaw(Host, Channel, ExpectedSchema, Request, OutResponse)
+			: EScopedQueryStatus::Invalid;
+	}
+
 	// ---- Diagnostics (Tests & Tooling) ----
 
 	bool TryGetQueryHandlerInfo(UObject* Host, FGameplayTag Channel, FScopedQueryHandlerInfo& OutInfo) const
 	{
 		return Domain ? Domain->TryGetQueryHandlerInfo(Host, Channel, OutInfo) : false;
+	}
+
+	int32 GetQueryHandlerCount(UObject* Host, FGameplayTag Channel) const
+	{
+		return Domain ? Domain->GetQueryHandlerCount(Host, Channel) : 0;
 	}
 
 	int32 GetActiveHostCount() const { return Domain ? Domain->GetActiveHostCount() : 0; }

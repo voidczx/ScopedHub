@@ -15,6 +15,7 @@
 #include "Subsystems/GameInstanceSubsystem.h"
 #include "Subsystems/WorldSubsystem.h"
 #include "UObject/UObjectGlobals.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 
 namespace ScopedHubDomainPrivate
 {
@@ -313,10 +314,13 @@ void UScopedHubDomain::ShutdownDomain()
 		}
 		for (TPair<FGameplayTag, FScopedHubQuerySlot>& SlotPair : Bucket.QuerySlots)
 		{
-			if (SlotPair.Value.HandlerBox.IsValid())
+			for (FScopedHubQueryHandlerEntry& Entry : SlotPair.Value.Handlers)
 			{
-				SlotPair.Value.HandlerBox->bRevoked = true;
-				SlotPair.Value.HandlerBox->Handler = nullptr;
+				if (Entry.HandlerBox.IsValid())
+				{
+					Entry.HandlerBox->bRevoked = true;
+					Entry.HandlerBox->Handler = nullptr;
+				}
 			}
 		}
 	}
@@ -339,6 +343,7 @@ void UScopedHubDomain::ShutdownDomain()
 	Storage->RemovingHostKeys.Empty();
 	Storage->ChannelSchemas.Empty();
 	Storage->QuerySchemas.Empty();
+	Storage->QueryRouteKeyProperties.Empty();
 }
 
 void UScopedHubDomain::HandleWorldDeinitializing(UWorld* DyingWorld)
@@ -918,28 +923,27 @@ void UScopedHubDomain::RemoveHostBucket(FObjectKey HostKey, bool bNotifyStateCle
 	for (TPair<FGameplayTag, FScopedHubQuerySlot>& SlotPair : Bucket.QuerySlots)
 	{
 		FScopedHubQuerySlot& Slot = SlotPair.Value;
-		if (!Slot.bHasHandler)
+		for (FScopedHubQueryHandlerEntry& Entry : Slot.Handlers)
 		{
-			continue;
-		}
-		if (Slot.HandlerBox.IsValid())
-		{
-			Slot.HandlerBox->bRevoked = true;
-			if (DispatchCtx.DispatchDepth == 0)
+			if (Entry.HandlerBox.IsValid())
 			{
-				Slot.HandlerBox->Handler = nullptr;
-			}
-		}
-		Storage->ActiveHandles.Remove(Slot.HandleId);
-		if (Slot.bHasOwner)
-		{
-			if (TArray<uint64>* Handles = Storage->OwnerHandles.Find(Slot.OwnerKey))
-			{
-				Handles->RemoveSingleSwap(Slot.HandleId);
-				if (Handles->IsEmpty())
+				Entry.HandlerBox->bRevoked = true;
+				if (DispatchCtx.DispatchDepth == 0)
 				{
-					Storage->OwnerHandles.Remove(Slot.OwnerKey);
-					CleanupOwnerTrackingIfUnused(Slot.OwnerKey);
+					Entry.HandlerBox->Handler = nullptr;
+				}
+			}
+			Storage->ActiveHandles.Remove(Entry.HandleId);
+			if (Entry.bHasOwner)
+			{
+				if (TArray<uint64>* Handles = Storage->OwnerHandles.Find(Entry.OwnerKey))
+				{
+					Handles->RemoveSingleSwap(Entry.HandleId);
+					if (Handles->IsEmpty())
+					{
+						Storage->OwnerHandles.Remove(Entry.OwnerKey);
+						CleanupOwnerTrackingIfUnused(Entry.OwnerKey);
+					}
 				}
 			}
 		}
@@ -1327,6 +1331,7 @@ void UScopedHubDomain::HandleOwnerActorDestroyed(AActor* DestroyedActor)
 
 void UScopedHubDomain::HandlePostGarbageCollect()
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(ScopedHubDomain_PostGC);
 	SweepInvalidComponentOwnersLocalOnly();
 }
 
@@ -1528,23 +1533,20 @@ void UScopedHubDomain::RevokeHandleInternal(uint64 HandleId, bool bRemoveFromOwn
 	{
 		if (FScopedHubQuerySlot* Slot = Bucket->QuerySlots.Find(Record.ChannelTag))
 		{
-			if (Slot->bHasHandler && Slot->HandleId == HandleId)
+			const int32 FoundIdx = Slot->Handlers.IndexOfByPredicate(
+				[HandleId](const FScopedHubQueryHandlerEntry& Entry) { return Entry.HandleId == HandleId; });
+			if (FoundIdx != INDEX_NONE)
 			{
-				if (Slot->HandlerBox.IsValid())
+				FScopedHubQueryHandlerEntry& Entry = Slot->Handlers[FoundIdx];
+				if (Entry.HandlerBox.IsValid())
 				{
-					Slot->HandlerBox->bRevoked = true;
+					Entry.HandlerBox->bRevoked = true;
 					if (DispatchDepth == 0)
 					{
-						Slot->HandlerBox->Handler = nullptr;
+						Entry.HandlerBox->Handler = nullptr;
 					}
 				}
-				Slot->bHasHandler = false;
-				Slot->HandleId = 0;
-				Slot->bHasOwner = false;
-				Slot->OwnerKey = FObjectKey();
-				Slot->WeakOwner.Reset();
-				Slot->Reason = NAME_None;
-				Slot->HandlerBox.Reset();
+				Slot->Handlers.RemoveAtSwap(FoundIdx);
 			}
 			if (bNotifyInfluenceChange)
 			{
